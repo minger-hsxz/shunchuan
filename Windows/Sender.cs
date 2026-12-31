@@ -13,7 +13,7 @@ using System.Web.Script.Serialization;
 using System.Security.Cryptography;
 
 class Sender:Form {
- class Item {
+ public class Item {
  public string path,id=Guid.NewGuid().ToString("N");
  public int batch,pos,total;
  public override string ToString(){return string.Format("第 {0} 批     {1}/{2}       {3}",batch,pos,total,Path.GetFileName(path));}
@@ -26,13 +26,39 @@ class Sender:Form {
  TcpListener server=new TcpListener(IPAddress.Any,0);
  static string Key(string p){return Regex.Replace(Path.GetFileName(p),"[0-9]+",m=>{
  string n=m.Value.TrimStart('0');return n.Length.ToString("D5")+n;});}
+
+ public class State { public Item[] items; public int batches,done; }
+ string StatePath {get{return Path.Combine(Path.GetDirectoryName(config),"paste-queue.json");}}
+ JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=int.MaxValue};}
+ void Restore(){
+ if(!File.Exists(StatePath))return;
+ var data=Json().Deserialize<State>(File.ReadAllText(StatePath));
+ foreach(var item in data.items){
+ if(item==null||string.IsNullOrEmpty(item.path)||!Path.IsPathRooted(item.path))throw new IOException("队列记录无效");
+ item.id=Guid.NewGuid().ToString("N");queue.Enqueue(item);
+ }
+ batches=data.batches;done=data.done;
+ }
+ string warning="";
+ bool SaveState(){
+ try{
+ string path=StatePath,tmp=path+".tmp";
+ Directory.CreateDirectory(Path.GetDirectoryName(path));
+ var bytes=Encoding.UTF8.GetBytes(Json().Serialize(new State{items=queue.ToArray(),batches=batches,done=done}));
+ using(var f=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None)){
+ f.Write(bytes,0,bytes.Length);f.Flush(true);}
+ if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+ warning="";return true;
+ }catch(Exception ex){warning="队列未保存，请勿退出。如磁盘空间不足请清理。"+ex.Message;return false;}
+ }
  void AddFiles(string[] paths){
  var a=paths.Where(IsMedia).OrderBy(Key,StringComparer.OrdinalIgnoreCase).ThenBy(p=>p,StringComparer.Ordinal).ToArray();
  if(a.Length!=paths.Length){MessageBox.Show("包含不支持的格式或目录，本批未加入。请选择图片或 MP4、MOV、M4V 视频。");return;}
  if(a.Length==0)return;
  lock(queue){
  batches++;
- for(int i=0;i<a.Length;i++)queue.Enqueue(new Item{path=a[i],batch=batches,pos=i+1,total=a.Length});
+ for(int i=0;i<a.Length;i++)queue.Enqueue(new Item{path=Path.GetFullPath(a[i]),batch=batches,pos=i+1,total=a.Length});
+ SaveState();
  }RefreshQueue();
  }
 
@@ -105,11 +131,11 @@ class Sender:Form {
  void RemovePending(bool all){
  Item[] targets;
  lock(queue){targets=all?queue.ToArray():list.SelectedItems.Cast<Item>().ToArray();}
- if(targets.Length==0){MessageBox.Show(all?"没有待传项目。":"请先选择要移除的项目，可按 Ctrl 或 Shift 多选。");return;}
+ if(targets.Length==0&&(!all||done==0)){MessageBox.Show(all?"没有待传项目。":"请先选择要移除的项目，可按 Ctrl 或 Shift 多选。");return;}
  if(MessageBox.Show(this,(all?"清空":"移除选中的 ")+targets.Length+" 个待传项目？电脑原文件和手机相册均保留。已开始下载的文件可能仍会保存。若手机正在接收，请停止快捷指令后重新扫码。","顺传",MessageBoxButtons.OKCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
- Drop(targets);RefreshQueue();
+ Drop(targets,all);RefreshQueue();
  }
- void Drop(Item[] targets){
+ void Drop(Item[] targets,bool all){
  lock(queue){
  var remove=new HashSet<Item>(targets);
  var keep=queue.Where(v=>!remove.Contains(v)).ToArray();
@@ -119,26 +145,42 @@ class Sender:Form {
  foreach(var v in group){v.pos=++i;v.total=n;queue.Enqueue(v);}
  }
  if(queue.Count==0||queue.Peek().id!=sent)sent="";
+ if(all&&queue.Count==0){done=batches=0;owner="";}
+ SaveState();
  }}
  void RefreshQueue(){
  lock(queue){
  var selected=list.SelectedItems.Cast<Item>().ToArray();list.BeginUpdate();list.Items.Clear();list.Items.AddRange(queue.Cast<object>().ToArray());foreach(var v in selected)if(list.Items.Contains(v))list.SelectedItems.Add(v);list.EndUpdate();
- status.Text=(owner==""?"等待手机连接":"已连接")+"     |     待保存 "+queue.Count+"     已保存 "+done+"     ·     关闭程序会清空队列，保留原图";
+ status.Text=(owner==""?"等待手机连接":"已连接")+"     |     待保存 "+queue.Count+"     已保存 "+done+"     ·     队列自动保存，原文件请勿移动";
+ if(warning!="")status.Text=warning;
+ status.ForeColor=warning==""?Color.Black:Color.Firebrick;
  }}
  Sender(string[] args){
  Text="顺传";ClientSize=new Size(940,660);MinimumSize=new Size(850,620);
  Font=new Font("Microsoft YaHei UI",10);BackColor=Color.White;Padding=new Padding(22);AllowDrop=true;
  pin=Guid.NewGuid().ToString("N").Substring(0,22);
  server.Start();port=((IPEndPoint)server.LocalEndpoint).Port;
- var hosts=Dns.GetHostAddresses(Dns.GetHostName()).Where(x=>x.AddressFamily==AddressFamily.InterNetwork&&!IPAddress.IsLoopback(x)).Select(x=>x+":"+port).ToArray();
+ Func<string[]> hosts=()=>System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==System.Net.NetworkInformation.OperationalStatus.Up).SelectMany(n=>n.GetIPProperties().UnicastAddresses).Select(a=>a.Address).Distinct().Where(x=>x.AddressFamily==AddressFamily.InterNetwork&&!IPAddress.IsLoopback(x)).Select(x=>x+":"+port).ToArray();
  var title=new Label{Text="顺传    /    iPhone 快捷指令版  ·  图片与视频",Dock=DockStyle.Top,Height=52,Font=new Font(Font.FontFamily,17,FontStyle.Bold),ForeColor=Color.Teal};
  var side=new Panel{Dock=DockStyle.Right,Width=245};
  var address=new ComboBox{Dock=DockStyle.Top,DropDownStyle=ComboBoxStyle.DropDownList};
  var pic=new PictureBox{Dock=DockStyle.Top,Height=224,SizeMode=PictureBoxSizeMode.CenterImage};
  address.SelectedIndexChanged+=(s,e)=>{var old=pic.Image;pic.Image=QR.Make("http://"+address.Text+"/"+pin);if(old!=null)old.Dispose();};
- address.Items.AddRange(hosts);if(hosts.Length>0)address.SelectedIndex=0;
- side.Controls.Add(new Label{Dock=DockStyle.Fill,Text="可拖入文件，每次一批。Ctrl / Shift 多选，Delete 移除。请在快捷指令中扫码接收。多网卡请先选择与手机同网段的地址。仅限可信网络，勿分享二维码。"});
- side.Controls.Add(pic);side.Controls.Add(address);
+ var renew=new Button{Text="刷新二维码并重新配对",Dock=DockStyle.Top,Height=40};
+ Action reset=()=>{
+ var previous=address.Text;
+ var ips=hosts();
+ lock(queue){owner=sent="";pin=Guid.NewGuid().ToString("N").Substring(0,22);
+ foreach(var item in queue)item.id=Guid.NewGuid().ToString("N");}
+ address.Items.Clear();if(pic.Image!=null){pic.Image.Dispose();pic.Image=null;}
+ address.Items.AddRange(ips);
+ if(ips.Length>0)address.SelectedIndex=Math.Max(0,Array.IndexOf(ips,previous));
+ RefreshQueue();
+ if(ips.Length==0)status.Text="未找到网络地址，联网后请刷新二维码。";
+ };
+ renew.Click+=(s,e)=>reset();
+ side.Controls.Add(new Label{Dock=DockStyle.Fill,Text="卡住时先停止手机快捷指令，再刷新二维码重扫，待传队列保留。\r\n\r\n可拖入文件，每次一批。Ctrl / Shift 多选，Delete 移除。请在快捷指令中扫码接收。多网卡请先选择与手机同网段的地址。仅限可信网络，勿分享二维码。"});
+ side.Controls.Add(renew);side.Controls.Add(pic);side.Controls.Add(address);
  var bar=new FlowLayoutPanel{Dock=DockStyle.Top,Height=64,Padding=new Padding(0,10,0,0)};
  var add=new Button{Text="＋  添加图片或视频",Width=170,Height=38,BackColor=Color.Teal,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
  add.Click+=(s,e)=>{using(var d=new OpenFileDialog{Multiselect=true,Filter="图片与视频|*.jpg;*.jpeg;*.png;*.gif;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.mp4;*.mov;*.m4v"})if(d.ShowDialog()==DialogResult.OK)AddFiles(d.FileNames);};
@@ -159,14 +201,16 @@ class Sender:Form {
  row.Controls.AddRange(new Control[]{location,choose,open});
  try{if(File.Exists(config)){var f=File.ReadAllText(config);if(Path.IsPathRooted(f))folder=f;}}catch(Exception ex){MessageBox.Show(ex.Message);}
  ShowFolder();
- FormClosing+=(s,e)=>{if(copying)e.Cancel=true;};
+ FormClosing+=(s,e)=>{if(copying){e.Cancel=true;return;}
+ lock(queue){if(warning!=""&&!SaveState()){e.Cancel=true;RefreshQueue();return;}
+ pin=null;owner="";}};
  
  Controls.AddRange(new Control[]{list,side,status,row,bar,title});
  DragEnter+=(s,e)=>e.Effect=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;
  DragDrop+=(s,e)=>AddFiles((string[])e.Data.GetData(DataFormats.FileDrop));
- AddFiles(args);RefreshQueue();
+ Restore();AddFiles(args);reset();
  Shown+=(s,e)=>{
- new Thread(()=>{while(true){var c=server.AcceptTcpClient();ThreadPool.QueueUserWorkItem(_=>Serve(c));}}){IsBackground=true}.Start();};
+ new Thread(()=>{while(true){try{var c=server.AcceptTcpClient();ThreadPool.QueueUserWorkItem(_=>Serve(c));}catch(SocketException){Thread.Sleep(300);}}}){IsBackground=true}.Start();};
  }
  static void Reply(Stream s,int code,string body,Stream file=null,string mime="application/octet-stream"){
  var bytes=Encoding.UTF8.GetBytes(body);
@@ -175,32 +219,37 @@ class Sender:Form {
  }
  void Serve(TcpClient c){
  using(c)try{
- c.ReceiveTimeout=5000;c.SendTimeout=120000;
+ c.NoDelay=true;c.ReceiveTimeout=5000;c.SendTimeout=30000;
  var s=c.GetStream();var buf=new StringBuilder();
  while(buf.Length<8192){int x=s.ReadByte();if(x<0)return;buf.Append((char)x);if(x==10&&buf.ToString().EndsWith("\r\n\r\n"))break;}
  var lines=buf.ToString().Split(new[]{"\r\n"},StringSplitOptions.None);
  var req=lines[0].Split(' ');if(req[0]=="POST"){
+ if(lines.Any(l=>l.StartsWith("Expect: 100-continue",StringComparison.OrdinalIgnoreCase))){
+ var interim=Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");s.Write(interim,0,interim.Length);}
  foreach(string line in lines)if(line.StartsWith("Content-Length:",StringComparison.OrdinalIgnoreCase)){
  int n;if(!int.TryParse(line.Substring(15).Trim(),out n)||n<0||n>4096)return;
  for(int i=0;i<n;i++)if(s.ReadByte()<0)return;
  }}
  string client=((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString();
  string prefix="http://"+((IPEndPoint)c.Client.LocalEndPoint).Address+":"+port+"/";
- bool manifest=req[0]=="GET"&&req[1]=="/"+pin;
+ bool manifest;string[] urls=null;
  bool changed=false;int code=200;string result="[]",path=null,requested="";
  lock(queue){
+ manifest=pin!=null&&req[0]=="GET"&&req[1]=="/"+pin;
  var t=queue.Count>0?queue.Peek():null;
  if(manifest&&owner==""){owner=client;changed=true;}
  if(owner!=client)code=403;
- else if(manifest)result=new JavaScriptSerializer().Serialize(queue.Select(v=>prefix+v.id+Path.GetExtension(v.path).ToLowerInvariant()).ToArray());
+ else if(manifest)urls=queue.Select(v=>prefix+v.id+Path.GetExtension(v.path).ToLowerInvariant()).ToArray();
  else if(t!=null&&req[1]=="/"+t.id+Path.GetExtension(t.path).ToLowerInvariant()){
  if(req[0]=="GET"){path=t.path;requested=t.id;}
- else if(req[0]=="POST"&&sent==t.id){queue.Dequeue();done++;changed=true;sent="";result="{}";}
+ else if(req[0]=="POST"&&sent==t.id){queue.Dequeue();done++;changed=true;
+ if(SaveState()){sent="";result="{}";}
+ else{var rest=queue.ToArray();queue.Clear();queue.Enqueue(t);foreach(var v in rest)queue.Enqueue(v);done--;code=503;}}
  else code=409;
  }else code=409;
  }
  if(changed)BeginInvoke(new Action(RefreshQueue));
- if(code==409&&req[0]=="GET")return; // Stop stale shortcuts before they try to save an error response.
+ if(urls!=null)result=Json().Serialize(urls);
  if(path==null)Reply(s,code,result);
  else {FileStream f;try{f=File.OpenRead(path);}catch{Reply(s,410,"{}");return;}string ext=Path.GetExtension(path).Substring(1).ToLowerInvariant();
  if(ext=="jpg")ext="jpeg";if(ext=="tif")ext="tiff";
@@ -211,7 +260,10 @@ class Sender:Form {
  }}
  }catch(Exception){}
  }
- [STAThread]static void Main(string[] args){Application.EnableVisualStyles();Application.Run(new Sender(args));}
+ [STAThread]static void Main(string[] args){Application.EnableVisualStyles();bool first;
+ using(var guard=new Mutex(true,@"Local\ShunChuanPasteQueueV2",out first)){
+ if(!first){MessageBox.Show("顺传已打开，请在原窗口添加文件。");return;}
+ try{Application.Run(new Sender(args));}catch(Exception ex){MessageBox.Show("无法打开顺传，已保留队列文件。"+ex.Message);}}}
 }
 
 
