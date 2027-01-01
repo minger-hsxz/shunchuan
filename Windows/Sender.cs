@@ -210,7 +210,7 @@ class Sender:Form {
  DragDrop+=(s,e)=>AddFiles((string[])e.Data.GetData(DataFormats.FileDrop));
  Restore();
  var order=new CheckBox{Text="按队列改写发送副本的拍摄时间（仅 JPG / PNG，扫码前设置）",Dock=DockStyle.Top,Height=36,Checked=ordered,ForeColor=Color.Teal};
- Controls.Add(order);order.BringToFront();
+ Controls.Add(order);Controls.SetChildIndex(order,2); // Reserve space above the list before DockStyle.Fill runs.
  order.CheckedChanged+=(s,e)=>{lock(queue){ordered=order.Checked;foreach(var item in queue)item.stamp=0;SaveState();}RefreshQueue();};
  AddFiles(args);reset();
  Shown+=(s,e)=>{
