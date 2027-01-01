@@ -15,7 +15,7 @@ using System.Security.Cryptography;
 class Sender:Form {
  public class Item {
  public string path,id=Guid.NewGuid().ToString("N");
- public int batch,pos,total;
+ public int batch,pos,total; public long stamp;
  public override string ToString(){return string.Format("第 {0} 批     {1}/{2}       {3}",batch,pos,total,Path.GetFileName(path));}
  }
  Queue<Item> queue=new Queue<Item>();
@@ -27,8 +27,8 @@ class Sender:Form {
  static string Key(string p){return Regex.Replace(Path.GetFileName(p),"[0-9]+",m=>{
  string n=m.Value.TrimStart('0');return n.Length.ToString("D5")+n;});}
 
- public class State { public Item[] items; public int batches,done; }
- string StatePath {get{return Path.Combine(Path.GetDirectoryName(config),"paste-queue.json");}}
+ public class State { public Item[] items; public int batches,done; public long last; public bool ordered; }
+ long last; bool ordered; string StatePath {get{return Path.Combine(Path.GetDirectoryName(config),"paste-queue.json");}}
  JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=int.MaxValue};}
  void Restore(){
  if(!File.Exists(StatePath))return;
@@ -37,14 +37,14 @@ class Sender:Form {
  if(item==null||string.IsNullOrEmpty(item.path)||!Path.IsPathRooted(item.path))throw new IOException("队列记录无效");
  item.id=Guid.NewGuid().ToString("N");queue.Enqueue(item);
  }
- batches=data.batches;done=data.done;
+ last=data.last;ordered=data.ordered;batches=data.batches;done=data.done;
  }
  string warning="";
  bool SaveState(){
  try{
  string path=StatePath,tmp=path+".tmp";
  Directory.CreateDirectory(Path.GetDirectoryName(path));
- var bytes=Encoding.UTF8.GetBytes(Json().Serialize(new State{items=queue.ToArray(),batches=batches,done=done}));
+ var bytes=Encoding.UTF8.GetBytes(Json().Serialize(new State{last=last,ordered=ordered,items=queue.ToArray(),batches=batches,done=done}));
  using(var f=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None)){
  f.Write(bytes,0,bytes.Length);f.Flush(true);}
  if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
@@ -208,9 +208,18 @@ class Sender:Form {
  Controls.AddRange(new Control[]{list,side,status,row,bar,title});
  DragEnter+=(s,e)=>e.Effect=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;
  DragDrop+=(s,e)=>AddFiles((string[])e.Data.GetData(DataFormats.FileDrop));
- Restore();AddFiles(args);reset();
+ Restore();
+ var order=new CheckBox{Text="按队列改写发送副本的拍摄时间（仅 JPG / PNG，扫码前设置）",Dock=DockStyle.Top,Height=36,Checked=ordered,ForeColor=Color.Teal};
+ Controls.Add(order);order.BringToFront();
+ order.CheckedChanged+=(s,e)=>{lock(queue){ordered=order.Checked;foreach(var item in queue)item.stamp=0;SaveState();}RefreshQueue();};
+ AddFiles(args);reset();
  Shown+=(s,e)=>{
  new Thread(()=>{while(true){try{var c=server.AcceptTcpClient();ThreadPool.QueueUserWorkItem(_=>Serve(c));}catch(SocketException){Thread.Sleep(300);}}}){IsBackground=true}.Start();};
+ }
+ public static void Assign(Item[] images,long previous,long now){
+ const long sec=TimeSpan.TicksPerSecond;
+ long cursor=Math.Max(previous,now-now%sec-images.Length*sec);
+ foreach(var x in images){if(x.stamp==0)x.stamp=cursor+sec;cursor=x.stamp;}
  }
  static void Reply(Stream s,int code,string body,Stream file=null,string mime="application/octet-stream"){
  var bytes=Encoding.UTF8.GetBytes(body);
@@ -232,19 +241,24 @@ class Sender:Form {
  }}
  string client=((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString();
  string prefix="http://"+((IPEndPoint)c.Client.LocalEndPoint).Address+":"+port+"/";
- bool manifest;string[] urls=null;
+ long stamp=0;bool manifest;string[] urls=null;
  bool changed=false;int code=200;string result="[]",path=null,requested="";
  lock(queue){
  manifest=pin!=null&&req[0]=="GET"&&req[1]=="/"+pin;
  var t=queue.Count>0?queue.Peek():null;
  if(manifest&&owner==""){owner=client;changed=true;}
  if(owner!=client)code=403;
- else if(manifest)urls=queue.Select(v=>prefix+v.id+Path.GetExtension(v.path).ToLowerInvariant()).ToArray();
+ else if(manifest){
+ if(ordered){
+ var images=queue.Where(x=>Regex.IsMatch(x.path,@"\.(jpe?g|png)$",RegexOptions.IgnoreCase)).ToArray();
+ Assign(images,last,DateTime.Now.Ticks);
+ SaveState();}
+ urls=queue.Select(v=>prefix+v.id+Path.GetExtension(v.path).ToLowerInvariant()).ToArray();}
  else if(t!=null&&req[1]=="/"+t.id+Path.GetExtension(t.path).ToLowerInvariant()){
- if(req[0]=="GET"){path=t.path;requested=t.id;}
- else if(req[0]=="POST"&&sent==t.id){queue.Dequeue();done++;changed=true;
+ if(req[0]=="GET"){stamp=t.stamp;path=t.path;requested=t.id;}
+ else if(req[0]=="POST"&&sent==t.id){long prior=last;last=Math.Max(last,t.stamp);queue.Dequeue();done++;changed=true;
  if(SaveState()){sent="";result="{}";}
- else{var rest=queue.ToArray();queue.Clear();queue.Enqueue(t);foreach(var v in rest)queue.Enqueue(v);done--;code=503;}}
+ else{var rest=queue.ToArray();queue.Clear();queue.Enqueue(t);foreach(var v in rest)queue.Enqueue(v);last=prior;done--;code=503;}}
  else code=409;
  }else code=409;
  }
@@ -255,7 +269,12 @@ class Sender:Form {
  if(ext=="jpg")ext="jpeg";if(ext=="tif")ext="tiff";
  using(f){if(f.Length==0){Reply(s,410,"[]");return;}
  string mime=ext=="mov"?"video/quicktime":(ext=="mp4"||ext=="m4v")?"video/mp4":"image/"+ext;
- Reply(s,200,"",f,mime);
+ if(stamp==0)Reply(s,200,"",f,mime);
+ else {
+ Stream copy;
+ try{using(var reader=new BinaryReader(f))copy=new Album().ConvertFile(reader.ReadBytes(checked((int)f.Length)),stamp);}
+ catch(Exception){BeginInvoke(new Action(()=>{status.Text="无法写入拍摄时间，请取消勾选后重扫或移除此文件："+Path.GetFileName(path);}));return;}
+ using(copy)Reply(s,200,"",copy,mime);}
  lock(queue){if(queue.Count>0&&queue.Peek().id==requested)sent=requested;}
  }}
  }catch(Exception){}
@@ -265,6 +284,3 @@ class Sender:Form {
  if(!first){MessageBox.Show("顺传已打开，请在原窗口添加文件。");return;}
  try{Application.Run(new Sender(args));}catch(Exception ex){MessageBox.Show("无法打开顺传，已保留队列文件。"+ex.Message);}}}
 }
-
-
-
