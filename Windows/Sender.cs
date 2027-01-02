@@ -209,7 +209,7 @@ class Sender:Form {
  DragEnter+=(s,e)=>e.Effect=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;
  DragDrop+=(s,e)=>AddFiles((string[])e.Data.GetData(DataFormats.FileDrop));
  Restore();
- var order=new CheckBox{Text="按队列改写发送副本的拍摄时间（仅 JPG / PNG，扫码前设置）",Dock=DockStyle.Top,Height=36,Checked=ordered,ForeColor=Color.Teal};
+ var order=new CheckBox{Text="按队列改写发送副本的拍摄时间（JPG、PNG、MP4、MOV、M4V）",Dock=DockStyle.Top,Height=36,Checked=ordered,ForeColor=Color.Teal};
  Controls.Add(order);Controls.SetChildIndex(order,2); // Reserve space above the list before DockStyle.Fill runs.
  order.CheckedChanged+=(s,e)=>{lock(queue){ordered=order.Checked;foreach(var item in queue)item.stamp=0;SaveState();}RefreshQueue();};
  AddFiles(args);reset();
@@ -219,12 +219,12 @@ class Sender:Form {
  public static void Assign(Item[] images,long previous,long now){
  const long sec=TimeSpan.TicksPerSecond;
  long cursor=Math.Max(previous,now-now%sec-images.Length*sec);
- foreach(var x in images){if(x.stamp==0)x.stamp=cursor+sec;cursor=x.stamp;}
+ foreach(var x in images){if(x.stamp==0)x.stamp=cursor+sec;else if(x.stamp<=previous)x.stamp=previous+sec;previous=x.stamp;cursor=x.stamp;}
  }
- static void Reply(Stream s,int code,string body,Stream file=null,string mime="application/octet-stream"){
+ static void Reply(Stream s,int code,string body,Stream file=null,string mime="application/octet-stream",VideoDates video=null){
  var bytes=Encoding.UTF8.GetBytes(body);
  var h=Encoding.ASCII.GetBytes("HTTP/1.1 "+code+" "+(code==200?"OK":"Error")+"\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: "+(file==null?"application/json":mime)+"\r\nContent-Length: "+(file==null?bytes.Length:file.Length)+"\r\n\r\n");
- s.Write(h,0,h.Length);if(file!=null)file.CopyTo(s);else s.Write(bytes,0,bytes.Length);
+ s.Write(h,0,h.Length);if(video!=null)video.Send(s);else if(file!=null)file.CopyTo(s);else s.Write(bytes,0,bytes.Length);
  }
  void Serve(TcpClient c){
  using(c)try{
@@ -250,7 +250,7 @@ class Sender:Form {
  if(owner!=client)code=403;
  else if(manifest){
  if(ordered){
- var images=queue.Where(x=>Regex.IsMatch(x.path,@"\.(jpe?g|png)$",RegexOptions.IgnoreCase)).ToArray();
+ var images=queue.Where(x=>Regex.IsMatch(x.path,@"\.(jpe?g|png|mp4|mov|m4v)$",RegexOptions.IgnoreCase)).ToArray();
  Assign(images,last,DateTime.Now.Ticks);
  SaveState();}
  urls=queue.Select(v=>prefix+v.id+Path.GetExtension(v.path).ToLowerInvariant()).ToArray();}
@@ -270,6 +270,11 @@ class Sender:Form {
  using(f){if(f.Length==0){Reply(s,410,"[]");return;}
  string mime=ext=="mov"?"video/quicktime":(ext=="mp4"||ext=="m4v")?"video/mp4":"image/"+ext;
  if(stamp==0)Reply(s,200,"",f,mime);
+ else if(mime.StartsWith("video/")){
+ VideoDates video;
+ try{video=new VideoDates(f,stamp);}
+ catch(Exception){BeginInvoke(new Action(()=>{status.Text="无法改写视频时间，请取消勾选后重扫或移除："+Path.GetFileName(path);}));return;}
+ Reply(s,200,"",f,mime,video);}
  else {
  Stream copy;
  try{using(var reader=new BinaryReader(f))copy=new Album().ConvertFile(reader.ReadBytes(checked((int)f.Length)),stamp);}
